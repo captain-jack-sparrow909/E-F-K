@@ -1,0 +1,92 @@
+version: '3.8'
+
+services:
+  # Redis for pub/sub and rate limiting
+  redis:
+    image: redis:7-alpine
+    container_name: notes-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - notes-network
+    restart: unless-stopped
+
+  # API service (scalable)
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - DB_PATH=/data/notes.db
+    volumes:
+      - db-data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz').read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - notes-network
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+
+  # Frontend builder (build stage only)
+  frontend-builder:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+      - frontend-build:/app/dist
+      - /app/node_modules
+    command: sh -c "npm install && npm run build"
+    networks:
+      - notes-network
+
+  # Nginx reverse proxy
+  proxy:
+    build:
+      context: ./proxy
+      dockerfile: Dockerfile
+    ports:
+      - "80:80"
+    volumes:
+      - frontend-build:/usr/share/nginx/html:ro
+    depends_on:
+      - api
+      - frontend-builder
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost/nginx-health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - notes-network
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+    driver: local
+  db-data:
+    driver: local
+  frontend-build:
+    driver: local
+
+networks:
+  notes-network:
+    driver: bridge
